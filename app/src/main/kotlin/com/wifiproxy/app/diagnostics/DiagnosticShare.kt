@@ -22,10 +22,6 @@ object DiagnosticShare {
             ))
         }
         withContext(Dispatchers.Main.immediate) {
-            if (!capture.authorizes(snapshot)) {
-                withContext(Dispatchers.IO) { file.delete() }
-                error("Capture changed")
-            }
             val uri=FileProvider.getUriForFile(context,"${context.packageName}.diagnosticfiles",file)
             val send=Intent(Intent.ACTION_SEND).apply {
                 type="text/plain"
@@ -33,7 +29,11 @@ object DiagnosticShare {
                 clipData=ClipData.newUri(context.contentResolver,"Diagnostic capture",uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            context.startActivity(Intent.createChooser(send,"Export advanced diagnostic log"))
+            val chooser=Intent.createChooser(send,"Export advanced diagnostic log")
+            if (!capture.publish(snapshot) { context.startActivity(chooser) }) {
+                withContext(Dispatchers.IO) { file.delete() }
+                error("Capture changed")
+            }
         }
     }
 }

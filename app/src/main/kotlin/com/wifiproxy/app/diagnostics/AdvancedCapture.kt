@@ -97,6 +97,16 @@ class AdvancedCapture(
         return snapshot.generation == generation && (!snapshot.sensitive ||
             (until > 0 && include && snapshot.detailGeneration == detailGeneration))
     }
+    /**
+     * Linearizes final URI publication with stop, opt-out, clear and expiry.
+     * Prepare the intent before entering; the callback must be synchronous and must not do file IO.
+     */
+    @Synchronized fun publish(snapshot: DiagnosticSnapshot, publication: () -> Unit): Boolean {
+        if (!authorizes(snapshot)) return false
+        publication()
+        return true
+    }
+
     @Synchronized override fun begin(
         listener: DiagnosticListener, runId: Long, connectionId: Long, peer: InetAddress?,
     ): DiagnosticTrace {
