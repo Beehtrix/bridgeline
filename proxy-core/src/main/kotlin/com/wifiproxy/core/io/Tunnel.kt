@@ -1,5 +1,9 @@
 package com.wifiproxy.core.io
 
+import com.wifiproxy.core.diagnostics.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
@@ -48,17 +52,57 @@ class Tunnel(
     private val clock: () -> Long = ::monotonicMs,
     private val onUp: (Int) -> Unit = {},
     private val onDown: (Int) -> Unit = {},
+    private val trace: DiagnosticTrace = DiagnosticTrace.NONE,
 ) {
     init {
         require(idleTimeoutMs > 0) { "idleTimeoutMs must be positive" }
     }
 
-    suspend fun run(closeWhenResponseEnds: Boolean): TunnelResult = coroutineScope {
+    suspend fun run(closeWhenResponseEnds: Boolean): TunnelResult {
+        val diagnostic = trace.safe()
+        val started = diagnostic.elapsedMs()
+        val activity = AtomicLong(started)
+        val sentUp = AtomicLong()
+        val sentDown = AtomicLong()
+        var result: TunnelResult? = null
+        var cancelled = false
+        try {
+            return pumpBoth(closeWhenResponseEnds, diagnostic, activity, sentUp, sentDown).also { result = it }
+        } catch (e: CancellationException) {
+            cancelled = true
+            throw e
+        } finally {
+            val now = diagnostic.elapsedMs()
+            diagnostic.event(DiagnosticPhase.TUNNEL_RESULT, DiagnosticFields(
+                outcome = when {
+                    cancelled -> DiagnosticOutcome.CANCELLED
+                    result?.end == TunnelEnd.IDLE -> DiagnosticOutcome.IDLE
+                    result?.end == TunnelEnd.BOTH_EOF || result?.end == TunnelEnd.RESPONSE_ENDED -> DiagnosticOutcome.EOF
+                    else -> DiagnosticOutcome.FAILED
+                }, tunnelEnd = result?.end, responseComplete = result?.responseComplete,
+                durationMs = now - started, idleMs = now - activity.get(), upBytes = sentUp.get(), downBytes = sentDown.get(),
+            ))
+        }
+    }
+
+    private suspend fun pumpBoth(
+        closeWhenResponseEnds: Boolean, diagnostic: DiagnosticTrace, activity: AtomicLong,
+        sentUp: AtomicLong, sentDown: AtomicLong,
+    ): TunnelResult = coroutineScope {
         val lastActivity = AtomicLong(clock())
         val failure = AtomicReference<TunnelResult?>()
         val idled = AtomicBoolean(false)
         val responseEnded = AtomicBoolean(false)
         val responseComplete = AtomicBoolean(false)
+
+        suspend fun recordFailure(end: TunnelEnd, error: IOException, operation: DiagnosticOperation, side: DiagnosticSide) {
+            if (failure.compareAndSet(null, TunnelResult(end, error)) && currentCoroutineContext().isActive) {
+                diagnostic.event(DiagnosticPhase.TUNNEL_FAILURE, DiagnosticFields(
+                    outcome = DiagnosticOutcome.FAILED, tunnelEnd = end,
+                    operation = operation, side = side, exceptionClass = error.javaClass.simpleName,
+                ))
+            }
+        }
 
         // Declared lazily and started together below so each side can cancel the other by
         // referencing a Job that is guaranteed to be assigned before either one actually runs.
@@ -68,20 +112,22 @@ class Tunnel(
         up = launch(start = CoroutineStart.LAZY) {
             when (val result = pump(loop, client, upstream, ByteBuffer.allocate(BUFFER_SIZE)) { n ->
                 lastActivity.set(clock())
+                activity.set(diagnostic.elapsedMs()); sentUp.addAndGet(n.toLong())
                 onUp(n)
             }) {
                 is PumpResult.ReadFailed -> {
-                    failure.compareAndSet(null, TunnelResult(TunnelEnd.CLIENT_FAILED, result.error))
+                    recordFailure(TunnelEnd.CLIENT_FAILED, result.error, DiagnosticOperation.READ, DiagnosticSide.CLIENT)
                     down.cancel()
                 }
                 is PumpResult.WriteFailed ->
-                    failure.compareAndSet(null, TunnelResult(TunnelEnd.UPSTREAM_FAILED, result.error))
+                    recordFailure(TunnelEnd.UPSTREAM_FAILED, result.error, DiagnosticOperation.WRITE, DiagnosticSide.UPSTREAM)
                 PumpResult.Eof -> {}
             }
         }
         down = launch(start = CoroutineStart.LAZY) {
             when (val result = pump(loop, upstream, client, ByteBuffer.allocate(BUFFER_SIZE)) { n ->
                 lastActivity.set(clock())
+                activity.set(diagnostic.elapsedMs()); sentDown.addAndGet(n.toLong())
                 onDown(n)
             }) {
                 PumpResult.Eof -> {
@@ -92,11 +138,11 @@ class Tunnel(
                     }
                 }
                 is PumpResult.ReadFailed -> {
-                    failure.compareAndSet(null, TunnelResult(TunnelEnd.UPSTREAM_FAILED, result.error))
+                    recordFailure(TunnelEnd.UPSTREAM_FAILED, result.error, DiagnosticOperation.READ, DiagnosticSide.UPSTREAM)
                     up.cancel()
                 }
                 is PumpResult.WriteFailed ->
-                    failure.compareAndSet(null, TunnelResult(TunnelEnd.CLIENT_FAILED, result.error))
+                    recordFailure(TunnelEnd.CLIENT_FAILED, result.error, DiagnosticOperation.WRITE, DiagnosticSide.CLIENT)
             }
         }
         val idle = launch {

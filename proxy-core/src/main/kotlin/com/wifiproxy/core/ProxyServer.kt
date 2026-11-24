@@ -407,7 +407,7 @@ class ProxyServer(
     }
 
     private suspend fun handle(r: Run, client: SocketChannel, peer: InetAddress, trace: DiagnosticTrace) {
-        val receivedAt = monotonicMs()
+        val receivedAt = trace.elapsedMs()
         // Held for the whole time this connection is unadmitted - released early in proxy() only
         // once admission actually succeeds; every other path (including a drained rejection
         // response) releases it here, in the outer finally, exactly once via the CAS in release().
@@ -458,7 +458,7 @@ class ProxyServer(
         } finally {
             pendingHead.release()
             r.inFlight.decrementAndGet()
-            trace.event(DiagnosticPhase.FINISHED, DiagnosticFields(durationMs = monotonicMs() - receivedAt))
+            trace.event(DiagnosticPhase.FINISHED, DiagnosticFields(durationMs = trace.elapsedMs() - receivedAt))
             // A direct client.close() can defer the fd release (and the RST of an abortive close)
             // until the loop's selector wakes up and processes the cancelled key; closeChannel
             // nudges it so a revoked or aborted peer is never left waiting on a close that
@@ -527,6 +527,7 @@ class ProxyServer(
         var openedAtMs = -1L
         var end: TunnelEnd? = null
         var abort = ProxyEvent.TunnelAbort.CANCELLED
+        var writeSide: DiagnosticSide? = null
         try {
             // A revoke that raced with the admission check above must still win. Never creates a
             // slot, even under open admission: a revoked auto slot's replacement is a new slot,
@@ -545,11 +546,14 @@ class ProxyServer(
             openedAtMs = monotonicMs()
             safeOnEvent(ProxyEvent.TunnelOpened(peer, port, kind), trace)
             if (forward == null) {
+                writeSide = DiagnosticSide.CLIENT
                 writeFully(r.nio, client, HttpResponse.CONNECTION_ESTABLISHED)
             } else {
+                writeSide = DiagnosticSide.UPSTREAM
                 writeFully(r.nio, up, forward.upstreamHead())
             }
             if (leftover.isNotEmpty()) {
+                writeSide = DiagnosticSide.UPSTREAM
                 writeFully(r.nio, up, leftover)
                 registry.addBytes(slot.id, leftover.size.toLong(), 0)
                 upBytes.addAndGet(leftover.size.toLong())
@@ -557,6 +561,7 @@ class ProxyServer(
             val result = try {
                 Tunnel(
                     r.nio, client, up, idleTimeoutFor(up, port),
+                    trace = trace,
                     onUp = {
                         registry.addBytes(slot.id, it.toLong(), 0)
                         upBytes.addAndGet(it.toLong())
@@ -601,6 +606,10 @@ class ProxyServer(
             throw e
         } catch (e: IOException) {
             // Only for the TunnelClosed event; handle() still treats it as a routine reset.
+            trace.event(DiagnosticPhase.TUNNEL_FAILURE, DiagnosticFields(
+                outcome = if (currentCoroutineContext().isActive) DiagnosticOutcome.FAILED else DiagnosticOutcome.CANCELLED,
+                operation = DiagnosticOperation.WRITE, side = writeSide, exceptionClass = e.javaClass.simpleName,
+            ))
             abort = ProxyEvent.TunnelAbort.IO_ERROR
             throw e
         } catch (e: Exception) {
