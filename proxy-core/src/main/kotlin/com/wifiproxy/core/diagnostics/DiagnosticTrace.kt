@@ -16,6 +16,10 @@ enum class FilterCategory { RESERVED, PRIVATE, CGNAT, LOOPBACK, LINK_LOCAL, MULT
 /** Only structured metadata. No arbitrary log message, exception message, request path or identity. */
 data class DiagnosticFields(
     val port: Int? = null,
+    val refusal: com.wifiproxy.core.ProxyEvent.RefusalReason? = null,
+    val addressIndex: Int? = null,
+    val tunnelEnd: com.wifiproxy.core.io.TunnelEnd? = null,
+    val abort: com.wifiproxy.core.ProxyEvent.TunnelAbort? = null,
     val kind: Kind? = null,
     val status: Int? = null,
     val outcome: DiagnosticOutcome? = null,

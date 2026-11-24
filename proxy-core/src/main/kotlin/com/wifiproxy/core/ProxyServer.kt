@@ -1,5 +1,6 @@
 package com.wifiproxy.core
 
+import com.wifiproxy.core.diagnostics.*
 import com.wifiproxy.core.clients.ClientRegistry
 import com.wifiproxy.core.clients.Slot
 import com.wifiproxy.core.content.LocalContent
@@ -74,6 +75,8 @@ class ProxyServer(
      *  block: admission and the data path both wait for it to return. Exceptions are caught, same
      *  as [onError]. */
     private val onEvent: (ProxyEvent) -> Unit = {},
+    private val diagnostics: DiagnosticSink = DiagnosticSink.NONE,
+    private val diagnosticListener: DiagnosticListener = DiagnosticListener.WIFI,
 ) {
     /** An upstream open that failed with [response]: either a refusal ([refusal], e.g. a blocked
      *  destination) or an upstream failure ([failure], with the exception class behind it). */
@@ -116,6 +119,8 @@ class ProxyServer(
         val scope: CoroutineScope,
     ) {
         /** Total connections accepted but not yet fully handled; a pre-admission DoS guard. */
+        val diagnosticRun = DiagnosticIds.nextRun()
+        val connections = AtomicLong()
         val inFlight = AtomicInteger()
 
         /** Per-peer count of connections still reading their request head. */
@@ -249,9 +254,39 @@ class ProxyServer(
         runCatching { onEvicted() }
     }
 
-    private fun safeOnEvent(event: ProxyEvent) {
-        // Same guard again: verbose diagnostics must never throw into admission or the data path.
+    private fun safeOnEvent(event: ProxyEvent, trace: DiagnosticTrace = DiagnosticTrace.NONE) {
         runCatching { onEvent(event) }
+        when (event) {
+            is ProxyEvent.Refused -> trace.event(DiagnosticPhase.ADMISSION, DiagnosticFields(
+                outcome = DiagnosticOutcome.REFUSED, refusal = event.reason,
+                status = when (event.reason) {
+                    ProxyEvent.RefusalReason.MALFORMED, ProxyEvent.RefusalReason.HEAD_TOO_LARGE -> 400
+                    ProxyEvent.RefusalReason.UNKNOWN_LOCAL_PATH -> 404
+                    ProxyEvent.RefusalReason.METHOD_NOT_ALLOWED -> 405
+                    ProxyEvent.RefusalReason.TUNNEL_CAP -> 503
+                    ProxyEvent.RefusalReason.NOT_ADMITTED, ProxyEvent.RefusalReason.REGISTRY_FULL,
+                    ProxyEvent.RefusalReason.SLOT_CHANGED, ProxyEvent.RefusalReason.DESTINATION_BLOCKED -> 403
+                    else -> null
+                },
+            ))
+            is ProxyEvent.UpstreamFailed -> trace.event(DiagnosticPhase.CONNECT_END, DiagnosticFields(
+                port = event.port, outcome = DiagnosticOutcome.FAILED, exceptionClass = event.errorClass,
+                status = when (event.failure) {
+                    ProxyEvent.UpstreamFailure.NO_EGRESS -> 503
+                    ProxyEvent.UpstreamFailure.TIMEOUT -> 504
+                    else -> 502
+                },
+            ))
+            is ProxyEvent.LocalServed -> trace.event(DiagnosticPhase.ADMISSION, DiagnosticFields(status = 200, outcome = DiagnosticOutcome.OK))
+            is ProxyEvent.TunnelOpened -> trace.event(DiagnosticPhase.TUNNEL_OPEN, DiagnosticFields(
+                port = event.port, kind = DiagnosticFields.Kind.valueOf(event.kind.name), outcome = DiagnosticOutcome.OK,
+            ))
+            is ProxyEvent.TunnelClosed -> trace.event(DiagnosticPhase.TUNNEL_CLOSE, DiagnosticFields(
+                port = event.port, upBytes = event.upBytes, downBytes = event.downBytes,
+                durationMs = event.durationMs, tunnelEnd = event.end, abort = event.abort,
+            ))
+            is ProxyEvent.Evicted -> Unit
+        }
     }
 
     /** Why [admitOpen] just returned null for [peer]: only a peer that open admission would seat
@@ -323,6 +358,8 @@ class ProxyServer(
         }
         // A peer outside the subnet isn't on the local link: its address never reaches an event.
         val reportedPeer = peer.takeIf { config.peerSubnet.contains(it) }
+        val trace = diagnostics.safeBegin(diagnosticListener, r.diagnosticRun, r.connections.incrementAndGet(), reportedPeer)
+        trace.event(DiagnosticPhase.RECEIVED)
         val overGlobalCap = r.inFlight.get() >= config.maxConnections
         val overPendingHeadsTotalCap = r.pendingHeadsTotal.get() >= config.maxPendingHeads
         if (overGlobalCap || overPendingHeadsTotalCap) {
@@ -331,8 +368,9 @@ class ProxyServer(
                 ProxyEvent.Refused(
                     reportedPeer,
                     if (overGlobalCap) ProxyEvent.RefusalReason.CONNECTION_CAP else ProxyEvent.RefusalReason.PENDING_HEADS_CAP,
-                ),
+                ), trace,
             )
+            trace.event(DiagnosticPhase.FINISHED)
             return
         }
         var admittedPeer = false
@@ -342,18 +380,19 @@ class ProxyServer(
         }
         if (!admittedPeer) {
             rejectPreAdmission(r, client)
-            safeOnEvent(ProxyEvent.Refused(reportedPeer, ProxyEvent.RefusalReason.PER_PEER_CAP))
+            safeOnEvent(ProxyEvent.Refused(reportedPeer, ProxyEvent.RefusalReason.PER_PEER_CAP), trace)
+            trace.event(DiagnosticPhase.FINISHED)
             return
         }
         r.pendingHeadsTotal.incrementAndGet()
         r.inFlight.incrementAndGet()
-        startHandler(r, client, peer)
+        startHandler(r, client, peer, trace)
     }
 
     // ATOMIC guarantees handle()'s finally runs, so the counters and channel are always released.
     @OptIn(DelicateCoroutinesApi::class)
-    private fun startHandler(r: Run, client: SocketChannel, peer: InetAddress) {
-        r.scope.launch(start = CoroutineStart.ATOMIC) { handle(r, client, peer) }
+    private fun startHandler(r: Run, client: SocketChannel, peer: InetAddress, trace: DiagnosticTrace) {
+        r.scope.launch(start = CoroutineStart.ATOMIC) { handle(r, client, peer, trace) }
     }
 
     private fun rejectPreAdmission(r: Run, client: SocketChannel) {
@@ -367,14 +406,15 @@ class ProxyServer(
         runCatching { ch.socket().setSoLinger(true, 0) }
     }
 
-    private suspend fun handle(r: Run, client: SocketChannel, peer: InetAddress) {
+    private suspend fun handle(r: Run, client: SocketChannel, peer: InetAddress, trace: DiagnosticTrace) {
+        val receivedAt = monotonicMs()
         // Held for the whole time this connection is unadmitted - released early in proxy() only
         // once admission actually succeeds; every other path (including a drained rejection
         // response) releases it here, in the outer finally, exactly once via the CAS in release().
         val pendingHead = PendingHead(r, peer)
         try {
             if (!config.peerSubnet.contains(peer)) {
-                safeOnEvent(ProxyEvent.Refused(null, ProxyEvent.RefusalReason.OUTSIDE_SUBNET))
+                safeOnEvent(ProxyEvent.Refused(null, ProxyEvent.RefusalReason.OUTSIDE_SUBNET), trace)
                 return
             }
             // Tells a head timeout (a refusal) apart from a peer that just closed before sending
@@ -382,28 +422,30 @@ class ProxyServer(
             var headTimedOut = true
             val head = withTimeoutOrNull(config.headTimeoutMs) { readHead(r.nio, client).also { headTimedOut = false } }
             val h = head ?: run {
-                if (headTimedOut) safeOnEvent(ProxyEvent.Refused(peer, ProxyEvent.RefusalReason.HEAD_TIMEOUT))
+                if (headTimedOut) safeOnEvent(ProxyEvent.Refused(peer, ProxyEvent.RefusalReason.HEAD_TIMEOUT), trace)
                 return
             }
             when (val request = RequestParser.parse(h.text)) {
                 is ProxyRequest.Malformed -> {
-                    safeOnEvent(ProxyEvent.Refused(peer, ProxyEvent.RefusalReason.MALFORMED))
+                    trace.event(DiagnosticPhase.REQUEST, DiagnosticFields(kind = DiagnosticFields.Kind.MALFORMED))
+                    safeOnEvent(ProxyEvent.Refused(peer, ProxyEvent.RefusalReason.MALFORMED), trace)
                     respond(r.nio, client, HttpResponse.BAD_REQUEST)
                 }
                 is ProxyRequest.Local -> {
+                    trace.event(DiagnosticPhase.REQUEST, DiagnosticFields(kind = DiagnosticFields.Kind.LOCAL))
                     val response = r.local.serve(request, peer)
-                    safeOnEvent(localEvent(peer, request, response))
+                    safeOnEvent(localEvent(peer, request, response), trace)
                     respond(r.nio, client, response)
                 }
                 is ProxyRequest.Connect ->
-                    proxy(r, client, peer, pendingHead, request.host, request.port, h.leftover, forward = null)
+                    proxy(r, client, peer, pendingHead, request.host, request.port, h.leftover, forward = null, trace = trace)
                 is ProxyRequest.Forward ->
-                    proxy(r, client, peer, pendingHead, request.host, request.port, h.leftover, forward = request)
+                    proxy(r, client, peer, pendingHead, request.host, request.port, h.leftover, forward = request, trace = trace)
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: HeadTooLargeException) {
-            safeOnEvent(ProxyEvent.Refused(peer, ProxyEvent.RefusalReason.HEAD_TOO_LARGE))
+            safeOnEvent(ProxyEvent.Refused(peer, ProxyEvent.RefusalReason.HEAD_TOO_LARGE), trace)
             try {
                 respond(r.nio, client, HttpResponse.BAD_REQUEST)
             } catch (e: IOException) {
@@ -416,6 +458,7 @@ class ProxyServer(
         } finally {
             pendingHead.release()
             r.inFlight.decrementAndGet()
+            trace.event(DiagnosticPhase.FINISHED, DiagnosticFields(durationMs = monotonicMs() - receivedAt))
             // A direct client.close() can defer the fd release (and the RST of an abortive close)
             // until the loop's selector wakes up and processes the cancelled key; closeChannel
             // nudges it so a revoked or aborted peer is never left waiting on a close that
@@ -446,27 +489,31 @@ class ProxyServer(
         port: Int,
         leftover: ByteArray,
         forward: ProxyRequest.Forward?,
+        trace: DiagnosticTrace,
     ) {
+        trace.event(DiagnosticPhase.REQUEST, DiagnosticFields(port = port, kind = if (forward == null) DiagnosticFields.Kind.CONNECT else DiagnosticFields.Kind.FORWARD))
+        trace.destination(host)
         // Open admission is this listener's property, not the (shared) registry's: the USB
         // listener over the same registry never auto-creates a slot. A full registry is a 403. The
         // group owner's own address (the host phone's apps) never gets an auto slot either -
         // admitOpen itself enforces both of those (see its KDoc), so there's exactly one place
         // that owner/open-admission rule lives.
         val slot = admitOpen(peer) ?: run {
-            safeOnEvent(ProxyEvent.Refused(peer, noSeatReason(peer)))
+            safeOnEvent(ProxyEvent.Refused(peer, noSeatReason(peer)), trace)
             return respond(r.nio, client, HttpResponse.FORBIDDEN)
         }
         // The peer is genuinely admitted now; it's no longer part of the pre-admission DoS surface
         // the pending-head caps exist to bound, even though its response (or tunnel) isn't done yet.
         pendingHead.release()
+        trace.event(DiagnosticPhase.ADMISSION, DiagnosticFields(outcome = DiagnosticOutcome.ALLOWED))
         if (forward != null && egress.isValidated) {
             Probes.match(forward)?.let {
-                safeOnEvent(ProxyEvent.LocalServed(peer, ProxyEvent.LocalKind.PROBE))
+                safeOnEvent(ProxyEvent.LocalServed(peer, ProxyEvent.LocalKind.PROBE), trace)
                 return respond(r.nio, client, it)
             }
         }
         if (!registry.tryAcquireTunnel(slot.id)) {
-            safeOnEvent(ProxyEvent.Refused(peer, ProxyEvent.RefusalReason.TUNNEL_CAP))
+            safeOnEvent(ProxyEvent.Refused(peer, ProxyEvent.RefusalReason.TUNNEL_CAP), trace)
             return respond(r.nio, client, HttpResponse.SERVICE_UNAVAILABLE)
         }
 
@@ -485,18 +532,18 @@ class ProxyServer(
             // slot, even under open admission: a revoked auto slot's replacement is a new slot,
             // so its id differs and this connection is refused.
             if (registry.admittedSlot(peer)?.id != slot.id) {
-                safeOnEvent(ProxyEvent.Refused(peer, ProxyEvent.RefusalReason.SLOT_CHANGED))
+                safeOnEvent(ProxyEvent.Refused(peer, ProxyEvent.RefusalReason.SLOT_CHANGED), trace)
                 return respond(r.nio, client, HttpResponse.FORBIDDEN)
             }
             val up = try {
-                open(r, host, port)
+                open(r, host, port, trace)
             } catch (e: ProxyFailure) {
-                safeOnEvent(e.event(peer, port))
+                safeOnEvent(e.event(peer, port), trace)
                 return respond(r.nio, client, e.response)
             }
             upstream = up
             openedAtMs = monotonicMs()
-            safeOnEvent(ProxyEvent.TunnelOpened(peer, port, kind))
+            safeOnEvent(ProxyEvent.TunnelOpened(peer, port, kind), trace)
             if (forward == null) {
                 writeFully(r.nio, client, HttpResponse.CONNECTION_ESTABLISHED)
             } else {
@@ -570,7 +617,7 @@ class ProxyServer(
                     ProxyEvent.TunnelClosed(
                         peer, port, kind, upBytes.get(), downBytes.get(), monotonicMs() - openedAtMs, end,
                         abort = if (end == null) abort else null,
-                    ),
+                    ), trace,
                 )
             }
         }
@@ -579,17 +626,29 @@ class ProxyServer(
     /** Resolves and dials [host]:[port]. Every failure is a [ProxyFailure] carrying the response
      *  and, for diagnostics, what went wrong: a 502 is [ProxyEvent.UpstreamFailure.DNS] if the
      *  lookup failed and [ProxyEvent.UpstreamFailure.CONNECT_REFUSED] if the dial did. */
-    private suspend fun open(r: Run, host: String, port: Int): SocketChannel {
+    private suspend fun open(r: Run, host: String, port: Int, trace: DiagnosticTrace): SocketChannel {
         if (!egress.isAvailable) {
             throw ProxyFailure(HttpResponse.SERVICE_UNAVAILABLE, failure = ProxyEvent.UpstreamFailure.NO_EGRESS)
         }
         val currentFilter = filter
         var resolving = true
         try {
+            trace.event(DiagnosticPhase.DNS_START)
+            val dnsStart = monotonicMs()
             val resolved = withTimeoutOrNull(config.connectTimeoutMs) { egress.resolve(host) }
                 ?: throw ProxyFailure(HttpResponse.GATEWAY_TIMEOUT, failure = ProxyEvent.UpstreamFailure.TIMEOUT)
             if (resolved.isEmpty()) throw ProxyFailure(HttpResponse.BAD_GATEWAY, failure = ProxyEvent.UpstreamFailure.DNS)
-            val allowed = resolved.filter(currentFilter::isAllowed)
+            trace.event(DiagnosticPhase.DNS_END, DiagnosticFields(durationMs = monotonicMs() - dnsStart, addressCount = resolved.size))
+            trace.addresses(resolved)
+            val allowed = resolved.filterIndexed { index, address ->
+                val decision = currentFilter.decide(address)
+                trace.event(DiagnosticPhase.FILTER, DiagnosticFields(
+                    addressIndex = index, category = decision.category, rule = decision.rule,
+                    outcome = if (decision.allowed) DiagnosticOutcome.ALLOWED else DiagnosticOutcome.BLOCKED,
+                ))
+                decision.allowed
+            }
+            trace.event(DiagnosticPhase.FILTER, DiagnosticFields(addressCount = resolved.size, allowedCount = allowed.size))
             if (allowed.isEmpty()) {
                 throw ProxyFailure(HttpResponse.FORBIDDEN, refusal = ProxyEvent.RefusalReason.DESTINATION_BLOCKED)
             }
