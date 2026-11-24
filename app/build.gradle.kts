@@ -96,11 +96,21 @@ android {
         // (git-unavailable) fallback of 0 is floored here, not in appVersionName/BUILD itself.
         versionCode = gitBuildNumber.coerceAtLeast(1)
         versionName = appVersionName
+        buildConfigField("boolean", "ADVANCED_DIAGNOSTICS", "false")
+        val revision = providers.exec { commandLine("git", "rev-parse", "HEAD") }.standardOutput.asText.get().trim()
+        buildConfigField("String", "SOURCE_REVISION", "\"$revision\"")
     }
 
     buildTypes {
         debug {
             isMinifyEnabled = false
+        }
+        create("diagnostics") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".diagnostics"
+            versionNameSuffix = "-diagnostics"
+            signingConfig = signingConfigs.getByName("debug")
+            buildConfigField("boolean", "ADVANCED_DIAGNOSTICS", "true")
         }
     }
 
