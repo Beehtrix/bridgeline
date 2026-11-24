@@ -38,7 +38,7 @@ class AdvancedCapture(
     private val elapsed: () -> Long,
     private val wall: () -> Long,
     /** Must only schedule cleanup, never perform blocking IO on a producer's thread. */
-    private val onSensitiveCleared: () -> Unit = {},
+    private val onSensitiveCleared: (detailGeneration: Long) -> Unit = {},
 ) : DiagnosticSink {
     private val _state = MutableStateFlow(AdvancedCaptureState())
     val state: StateFlow<AdvancedCaptureState> = _state.asStateFlow()
@@ -178,7 +178,7 @@ class AdvancedCapture(
         include = false
         identities.values.forEach { bytes -= detailBytes(it) }
         identities.clear()
-        runCatching { onSensitiveCleared() }
+        runCatching { onSensitiveCleared(detailGeneration) }
     }
     private fun expire() {
         if (until != 0L && elapsed() >= until) {

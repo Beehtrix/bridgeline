@@ -41,6 +41,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.wifiproxy.app.BuildConfig
+import com.wifiproxy.app.diagnostics.AdvancedLoggingControls
 import com.wifiproxy.app.logs.formatClockTime
 import com.wifiproxy.app.logs.rememberVerboseActive
 import com.wifiproxy.app.service.SessionHolder
@@ -297,6 +298,8 @@ fun SettingsScreen(
                 )
             }
         }
+
+        if (BuildConfig.ADVANCED_DIAGNOSTICS) AdvancedLoggingControls()
 
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(text = "Network name", style = MaterialTheme.typography.titleMedium)

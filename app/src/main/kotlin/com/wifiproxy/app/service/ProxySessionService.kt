@@ -16,6 +16,11 @@ import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import com.wifiproxy.app.BuildConfig
+import com.wifiproxy.app.diagnostics.AdvancedDiagnostics
+import com.wifiproxy.core.ProxyServer
+import com.wifiproxy.core.diagnostics.DiagnosticSink
+import com.wifiproxy.core.diagnostics.DiagnosticListener
 import com.wifiproxy.app.MainActivity
 import com.wifiproxy.app.R
 import com.wifiproxy.app.egress.CellularEgress
@@ -277,6 +282,12 @@ class ProxySessionService : Service() {
             config = hostConfig::sessionConfig,
             scope = serviceScope,
             verbose = verbose::isActive,
+            serverFactory = SessionServerFactory { cfg, registry, upstream, filter, onError, onEvicted, onEvent ->
+                RealSessionServer(ProxyServer(cfg, registry, upstream, filter, onError, onEvicted, onEvent,
+                    diagnostics = if (BuildConfig.ADVANCED_DIAGNOSTICS) AdvancedDiagnostics.get(applicationContext) else DiagnosticSink.NONE,
+                    diagnosticListener = if (cfg.bindAddress.isLoopbackAddress) DiagnosticListener.USB else DiagnosticListener.WIFI,
+                ))
+            },
         )
         verboseSink.set(newController)
         // (C1) Set before this controller's start() is ever called: see the kdoc on

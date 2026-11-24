@@ -26,6 +26,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.wifiproxy.app.BuildConfig
+import com.wifiproxy.app.diagnostics.AdvancedDiagnosticsPanel
 import com.wifiproxy.app.session.LogEntry
 import com.wifiproxy.app.session.SessionRepository
 import com.wifiproxy.app.ui.ScreenTitle
@@ -44,6 +45,7 @@ fun DiagnosticsScreen(repository: SessionRepository, modifier: Modifier = Modifi
 
     Column(modifier = modifier.fillMaxSize().padding(16.dp)) {
         ScreenTitle(text = "Diagnostics")
+        if (BuildConfig.ADVANCED_DIAGNOSTICS) AdvancedDiagnosticsPanel()
 
         if (rememberVerboseActive(verboseUntil)) {
             Surface(
