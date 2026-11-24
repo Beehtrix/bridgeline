@@ -51,6 +51,8 @@ Contributions are welcome — see [`CONTRIBUTING.md`](CONTRIBUTING.md) to get st
 
 ## Using it
 
+**Separate troubleshooting APK:** this isolated branch also builds **Bridgeline Debug** (`com.wifiproxy.app.diagnostics`). Its advanced capture controls and optional destination logging are described in [the debugging guide](docs/diagnostics/README.md). The normal package keeps its existing privacy behavior; the Debug APK installs separately and requires its own setup.
+
 - **Wi-Fi Direct (open mode, the default):** start sharing, then join the host's `DIRECT-xy-…` group with its password. Any joined device can then use `http://<owner>:<port>/proxy.pac` (Automatic/Proxy Auto-Config) or the manual proxy `<owner>:<port>` directly, no PAC fetch needed first. iPhones can instead install `/proxy.mobileconfig` in Safari. "Require a code for each device" in Settings switches back to the per-device invite/token flow.
 - **USB (laptop):** turn on "USB sharing", then run `tools/usb-client/connect-usb.ps1` on the laptop (Windows). It finds `adb`, forwards `tcp:8081`, and sets the laptop's system proxy for you.
 - **VPN note:** a VPN on the host that covers this app routes the proxy's replies to Wi-Fi Direct clients into the tunnel, so those clients time out. The app warns on Home and in the Setup check. Fix by excluding this app from the VPN (split tunnelling) or turning the VPN off; it can't be fixed in-app without root.
@@ -70,7 +72,7 @@ Devices talk to Bridgeline as a plain HTTP proxy (`http://<owner>:<port>`), not 
   - The Wi-Fi password is the real security boundary. Use a strong one and share it only with people you trust.
   - Change it after sharing with someone you don't fully trust; changing it also disconnects everyone.
   - Prefer `https://` for anything sensitive.
-- **No logging of what you browse.** Bridgeline never logs website names or URLs. The optional verbose troubleshooting log records only device IPs, ports, sizes and timings, and it turns itself off after 30 minutes.
+- **No logging of what you browse in the normal package.** Bridgeline never logs website names or URLs. The separately installed Debug package can collect hostnames and resolved IPs only after an explicit destination-capture opt-in; see the [debugging guide](docs/diagnostics/README.md). The optional verbose troubleshooting log records only device IPs, ports, sizes and timings, and it turns itself off after 30 minutes.
 - **Reporting a vulnerability:** use GitHub's private vulnerability reporting (**Security → Report a vulnerability**) rather than a public issue.
 
 ## Versioning and releases
