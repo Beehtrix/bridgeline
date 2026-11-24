@@ -1,5 +1,7 @@
 package com.wifiproxy.core.egress
 
+import com.wifiproxy.core.diagnostics.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.IOException
@@ -26,6 +28,32 @@ interface Egress {
      */
     suspend fun resolve(host: String): List<InetAddress>
 
+    suspend fun resolve(host: String, trace: DiagnosticTrace): List<InetAddress> {
+        val diagnostic = trace.safe()
+        val start = diagnostic.elapsedMs()
+        diagnostic.event(DiagnosticPhase.DNS_START)
+        try {
+            return resolve(host).also {
+                diagnostic.addresses(it)
+                diagnostic.event(DiagnosticPhase.DNS_END, DiagnosticFields(
+                    outcome = DiagnosticOutcome.OK, durationMs = diagnostic.elapsedMs() - start,
+                    addressCount = it.size, ipv4Count = it.count { a -> a.address.size == 4 },
+                    ipv6Count = it.count { a -> a.address.size == 16 },
+                ))
+            }
+        } catch (e: Exception) {
+            diagnostic.event(DiagnosticPhase.DNS_END, DiagnosticFields(
+                outcome = when (e) {
+                    is CancellationException -> DiagnosticOutcome.CANCELLED
+                    is java.net.SocketTimeoutException -> DiagnosticOutcome.TIMEOUT
+                    else -> DiagnosticOutcome.FAILED
+                }, operation = DiagnosticOperation.RESOLVE, exceptionClass = e.javaClass.simpleName,
+                durationMs = diagnostic.elapsedMs() - start,
+            ))
+            throw e
+        }
+    }
+
     /**
      * A new, unconnected channel bound to the egress network: an implementation must never
      * return a channel that isn't bound to it ("bound or refuse"). If binding fails, it must
@@ -34,6 +62,21 @@ interface Egress {
      * block briefly while binding, so never call this from the NioLoop thread.
      */
     suspend fun newChannel(): SocketChannel
+
+    suspend fun newChannel(trace: DiagnosticTrace): SocketChannel {
+        val diagnostic = trace.safe()
+        try {
+            val channel = newChannel()
+            diagnostic.event(DiagnosticPhase.SOCKET_BIND, DiagnosticFields(outcome = DiagnosticOutcome.OK, operation = DiagnosticOperation.BIND))
+            return channel
+        } catch (e: Exception) {
+            diagnostic.event(DiagnosticPhase.SOCKET_BIND, DiagnosticFields(
+                outcome = if (e is CancellationException) DiagnosticOutcome.CANCELLED else DiagnosticOutcome.FAILED,
+                operation = DiagnosticOperation.BIND, exceptionClass = e.javaClass.simpleName,
+            ))
+            throw e
+        }
+    }
 }
 
 /** Thrown by [Egress.newChannel] (or a dial attempt) when the egress network no longer exists. */

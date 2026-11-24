@@ -106,6 +106,7 @@ class AdvancedCapture(
     }
 
     private fun trace(gen: Long, detailGen: Long, id: String, peer: String?): DiagnosticTrace = object : DiagnosticTrace {
+        override fun elapsedMs(): Long = elapsed()
         override fun event(phase: DiagnosticPhase, fields: DiagnosticFields) { record(gen, id, peer, phase, fields) }
         override fun destination(host: String) { updateIdentity(gen, detailGen, id, host = host) }
         override fun addresses(addresses: List<InetAddress>) { updateIdentity(gen, detailGen, id, addresses = addresses) }

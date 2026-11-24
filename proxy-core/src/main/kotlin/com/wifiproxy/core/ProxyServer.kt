@@ -633,13 +633,11 @@ class ProxyServer(
         val currentFilter = filter
         var resolving = true
         try {
-            trace.event(DiagnosticPhase.DNS_START)
-            val dnsStart = monotonicMs()
-            val resolved = withTimeoutOrNull(config.connectTimeoutMs) { egress.resolve(host) }
+            val resolved = withTimeoutOrNull(config.connectTimeoutMs) {
+                if (trace === DiagnosticTrace.NONE) egress.resolve(host) else egress.resolve(host, trace)
+            }
                 ?: throw ProxyFailure(HttpResponse.GATEWAY_TIMEOUT, failure = ProxyEvent.UpstreamFailure.TIMEOUT)
             if (resolved.isEmpty()) throw ProxyFailure(HttpResponse.BAD_GATEWAY, failure = ProxyEvent.UpstreamFailure.DNS)
-            trace.event(DiagnosticPhase.DNS_END, DiagnosticFields(durationMs = monotonicMs() - dnsStart, addressCount = resolved.size))
-            trace.addresses(resolved)
             val allowed = resolved.filterIndexed { index, address ->
                 val decision = currentFilter.decide(address)
                 trace.event(DiagnosticPhase.FILTER, DiagnosticFields(
@@ -653,7 +651,9 @@ class ProxyServer(
                 throw ProxyFailure(HttpResponse.FORBIDDEN, refusal = ProxyEvent.RefusalReason.DESTINATION_BLOCKED)
             }
             resolving = false
-            return r.dialer.dial(allowed, port)
+            val dialer = if (trace === DiagnosticTrace.NONE) r.dialer else
+                Dialer.forEgress(r.nio, egress, timeoutMs = config.connectTimeoutMs, trace = trace)
+            return dialer.dial(allowed, port)
         } catch (e: EgressUnavailableException) {
             throw ProxyFailure(HttpResponse.SERVICE_UNAVAILABLE, failure = ProxyEvent.UpstreamFailure.NO_EGRESS, error = e)
         } catch (e: SocketTimeoutException) {

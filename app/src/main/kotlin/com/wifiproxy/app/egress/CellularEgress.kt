@@ -198,6 +198,9 @@ class CellularEgress(
 
     override suspend fun resolve(host: String): List<InetAddress> = resolver.resolve(_network.value, host)
 
+    override suspend fun resolve(host: String, trace: com.wifiproxy.core.diagnostics.DiagnosticTrace): List<InetAddress> =
+        resolver.resolve(_network.value, host, trace)
+
     // No withContext/dispatcher hop here, deliberately: open()+bindSocket() are quick local calls
     // (ProxyServer already invokes this from Dispatchers.Default, not the NioLoop thread), and a
     // suspending dispatcher switch gives cancellation a window to fire at the withContext resume

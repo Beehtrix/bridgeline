@@ -1,5 +1,9 @@
 package com.wifiproxy.core.egress
 
+import com.wifiproxy.core.diagnostics.*
+import kotlinx.coroutines.CancellationException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import com.wifiproxy.core.io.NioLoop
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.coroutineScope
@@ -28,6 +32,7 @@ class Dialer(
     private val staggerMs: Long = 250,
     private val timeoutMs: Long = 10_000,
     private val close: (SocketChannel) -> Unit = { runCatching { it.close() } },
+    private val onWinner: (SocketChannel) -> Unit = {},
     private val connect: suspend (InetAddress, Int) -> SocketChannel,
 ) {
     suspend fun dial(addresses: List<InetAddress>, port: Int): SocketChannel {
@@ -67,6 +72,7 @@ class Dialer(
                 }
                 if (winner.complete(ch)) {
                     winnerChannel.set(ch)
+                    runCatching { onWinner(ch) }
                 } else {
                     close(ch)
                 }
@@ -91,10 +97,50 @@ class Dialer(
             return out
         }
 
-        fun forEgress(loop: NioLoop, egress: Egress, staggerMs: Long = 250, timeoutMs: Long = 10_000) =
-            Dialer(staggerMs, timeoutMs, close = loop::closeChannel) { address, port ->
+        fun forEgress(
+            loop: NioLoop, egress: Egress, staggerMs: Long = 250, timeoutMs: Long = 10_000,
+            trace: DiagnosticTrace = DiagnosticTrace.NONE,
+        ): Dialer {
+            if (trace === DiagnosticTrace.NONE) return Dialer(staggerMs, timeoutMs, close = loop::closeChannel) { address, port ->
                 connectChannel(loop, egress.newChannel(), InetSocketAddress(address, port))
             }
+            data class Attempt(val trace: DiagnosticTrace, val start: Long)
+            val attempts = ConcurrentHashMap<SocketChannel, Attempt>()
+            val sequence = AtomicInteger()
+            return Dialer(staggerMs, timeoutMs, close = { channel ->
+                attempts.remove(channel)?.let {
+                    it.trace.event(DiagnosticPhase.CONNECT_END, DiagnosticFields(
+                        outcome = DiagnosticOutcome.CANCELLED, winner = false, durationMs = it.trace.elapsedMs() - it.start,
+                    ))
+                }
+                loop.closeChannel(channel)
+            }, onWinner = { channel ->
+                attempts.remove(channel)?.let {
+                    it.trace.event(DiagnosticPhase.CONNECT_END, DiagnosticFields(
+                        outcome = DiagnosticOutcome.OK, winner = true, durationMs = it.trace.elapsedMs() - it.start,
+                    ))
+                }
+            }) { address, port ->
+                val child = trace.safe().attempt(sequence.incrementAndGet())
+                val started = child.elapsedMs()
+                child.event(DiagnosticPhase.CONNECT_START, DiagnosticFields(port = port, operation = DiagnosticOperation.CONNECT))
+                child.addresses(listOf(address))
+                var channel: SocketChannel? = null
+                try {
+                    channel = egress.newChannel(child)
+                    attempts[channel] = Attempt(child, started)
+                    connectChannel(loop, channel, InetSocketAddress(address, port))
+                } catch (e: Exception) {
+                    channel?.let { attempts.remove(it) }
+                    child.event(DiagnosticPhase.CONNECT_END, DiagnosticFields(
+                        outcome = if (e is CancellationException) DiagnosticOutcome.CANCELLED else DiagnosticOutcome.FAILED,
+                        operation = DiagnosticOperation.CONNECT, exceptionClass = e.javaClass.simpleName,
+                        durationMs = child.elapsedMs() - started, winner = false,
+                    ))
+                    throw e
+                }
+            }
+        }
     }
 }
 

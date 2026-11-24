@@ -16,6 +16,7 @@ enum class FilterCategory { RESERVED, PRIVATE, CGNAT, LOOPBACK, LINK_LOCAL, MULT
 /** Only structured metadata. No arbitrary log message, exception message, request path or identity. */
 data class DiagnosticFields(
     val port: Int? = null,
+    val winner: Boolean? = null,
     val refusal: com.wifiproxy.core.ProxyEvent.RefusalReason? = null,
     val addressIndex: Int? = null,
     val tunnelEnd: com.wifiproxy.core.io.TunnelEnd? = null,
@@ -43,6 +44,7 @@ data class DiagnosticFields(
 }
 
 interface DiagnosticTrace {
+    fun elapsedMs(): Long = System.nanoTime() / 1_000_000
     fun event(phase: DiagnosticPhase, fields: DiagnosticFields = DiagnosticFields())
     /** Identities go exclusively to separately guarded storage, never to ordinary event fields. */
     fun destination(host: String)
@@ -71,6 +73,7 @@ fun DiagnosticTrace.safe(): DiagnosticTrace {
     if (this === DiagnosticTrace.NONE) return this
     val delegate = this
     return object : DiagnosticTrace {
+        override fun elapsedMs(): Long = runCatching { delegate.elapsedMs() }.getOrElse { System.nanoTime() / 1_000_000 }
         override fun event(phase: DiagnosticPhase, fields: DiagnosticFields) { runCatching { delegate.event(phase, fields) } }
         override fun destination(host: String) { runCatching { delegate.destination(host) } }
         override fun addresses(addresses: List<InetAddress>) { runCatching { delegate.addresses(addresses) } }

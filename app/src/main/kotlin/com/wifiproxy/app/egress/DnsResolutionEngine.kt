@@ -1,5 +1,7 @@
 package com.wifiproxy.app.egress
 
+import com.wifiproxy.core.diagnostics.*
+import kotlinx.coroutines.CancellationException
 import com.wifiproxy.core.egress.EgressUnavailableException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
@@ -75,14 +77,42 @@ class DnsResolutionEngine<N : Any>(
      * [IOException] for any other query failure. Literal addresses are parsed directly and never
      * touch [network] or the cache.
      */
-    suspend fun resolve(network: N?, host: String): List<InetAddress> {
-        parseLiteral(host)?.let { return listOf(it) }
+    suspend fun resolve(network: N?, host: String, trace: DiagnosticTrace = DiagnosticTrace.NONE): List<InetAddress> {
+        if (trace === DiagnosticTrace.NONE) return resolveAddresses(network, host) {}
+        val diagnostic = trace.safe()
+        val started = diagnostic.elapsedMs()
+        var cache = DiagnosticCache.MISS
+        diagnostic.event(DiagnosticPhase.DNS_START)
+        try {
+            val addresses = resolveAddresses(network, host) { cache = it }
+            diagnostic.addresses(addresses)
+            diagnostic.event(DiagnosticPhase.DNS_END, DiagnosticFields(
+                cache = cache, outcome = DiagnosticOutcome.OK, addressCount = addresses.size,
+                ipv4Count = addresses.count { it.address.size == 4 }, ipv6Count = addresses.count { it.address.size == 16 },
+                durationMs = diagnostic.elapsedMs() - started,
+            ))
+            return addresses
+        } catch (e: Exception) {
+            diagnostic.event(DiagnosticPhase.DNS_END, DiagnosticFields(
+                cache = cache, outcome = when (e) {
+                    is CancellationException -> DiagnosticOutcome.CANCELLED
+                    is SocketTimeoutException -> DiagnosticOutcome.TIMEOUT
+                    else -> DiagnosticOutcome.FAILED
+                }, operation = DiagnosticOperation.RESOLVE, exceptionClass = e.javaClass.simpleName,
+                durationMs = diagnostic.elapsedMs() - started,
+            ))
+            throw e
+        }
+    }
+
+    private suspend fun resolveAddresses(network: N?, host: String, source: (DiagnosticCache) -> Unit): List<InetAddress> {
+        parseLiteral(host)?.let { source(DiagnosticCache.LITERAL); return listOf(it) }
         if (network == null) throw EgressUnavailableException("no cellular network")
 
         val key = CacheKey(network, host)
         synchronized(cacheLock) {
             cache[key]?.let { entry ->
-                if (entry.expiresAt > clock()) return entry.addresses
+                if (entry.expiresAt > clock()) { source(DiagnosticCache.HIT); return entry.addresses }
                 cache.remove(key)
             }
         }
