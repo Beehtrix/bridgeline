@@ -9,6 +9,14 @@ The 0.x entries are reconstructed history; their commit ranges are commit hashes
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-11-28
+
+### Fixed
+- Debug builds now sign with a repo-pinned keystore instead of each machine's/runner's own
+  auto-generated one. Previously a CI-built or released debug APK couldn't update-install over a
+  locally-built one (or vice versa): same applicationId, different auto-generated debug signing
+  cert, so Android refused it as a signature conflict.
+
 ## [1.1.0] - 2026-11-28
 
 ### Added
