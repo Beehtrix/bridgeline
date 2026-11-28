@@ -98,9 +98,23 @@ android {
         versionName = appVersionName
     }
 
+    // Pinned so every build - local, CI, and the tag-triggered release workflow - signs debug
+    // builds with the same key. Without this, each machine/runner auto-generates its own
+    // ~/.android/debug.keystore, so a CI-built APK can't update-install over a locally-built one
+    // (or vice versa): Android refuses it as a signature conflict.
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     buildTypes {
         debug {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 
