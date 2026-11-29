@@ -26,19 +26,37 @@ report results, good or bad, on issue #11.
 - **sing-box** on the iPhone. The App Store listing is linked from the official
   [Apple client page](https://sing-box.sagernet.org/clients/apple/) (named **sing-box MT** in some App
   Store regions). Install it while the iPhone still has Internet access.
-- The profile [`bridgeline-sing-box.json`](bridgeline-sing-box.json) from this folder, saved somewhere
-  the iPhone's **Files** app can open (for example iCloud Drive, or AirDrop it to the iPhone).
+- The profile [`bridgeline-sing-box.json`](bridgeline-sing-box.json) from this folder, saved in the
+  iPhone's **Files** app. See "Get the profile onto the iPhone" below.
+
+## Get the profile onto the iPhone
+
+The easiest way is to download it in Safari on the iPhone. This works while the iPhone is on Bridgeline
+with its normal Wi-Fi proxy setting (Safari already works that way), or on any other Internet
+connection:
+
+1. On the iPhone, open this guide in Safari, then **tap and hold** this link and choose **Download
+   Linked File**:
+   [bridgeline-sing-box.json](https://raw.githubusercontent.com/Mahtab-Labs-AI/bridgeline/main/tools/ios-client/bridgeline-sing-box.json)
+2. The file is saved to **Files → Downloads** (or wherever Safari's download location is set, under
+   Settings → Apps → Safari → Downloads).
+
+If Safari opens the file as text instead, tap the **Share** button and choose **Save to Files**.
+
+Other ways: AirDrop the file from a Mac, or save it to iCloud Drive from a computer.
 
 ## One-time setup
 
 1. **Check the host address.** The profile assumes Bridgeline's defaults: group owner `192.168.49.1`,
-   port `8080`. If you changed the port in Bridgeline's Settings, edit the profile before importing:
+   port `8080`. If you changed the port in Bridgeline's Settings, edit the profile before importing
+   (easiest on a computer, then transfer it):
    set `outbounds[0].server_port` to your port. (If the address isn't `192.168.49.1`, change
    `outbounds[0].server` **and** the `route_exclude_address` entry to match.)
 2. **Install the iPhone VPN component.** Open sing-box → **Dashboard**. If it only shows **Install
    Network Extension**, tap it and allow iOS to add a VPN configuration (enter the passcode if asked).
 3. **Import the profile.** On the Dashboard's **Profile** card, tap **+** → **Import from File** →
-   **Browse**, choose `bridgeline-sing-box.json`, and finish creating the profile. Select it.
+   **Browse**, choose `bridgeline-sing-box.json` (in **Downloads** if you used the link above), and
+   finish creating the profile. Select it.
 4. Leave **Include All Networks** off.
 
 Labels can differ slightly between sing-box versions.
