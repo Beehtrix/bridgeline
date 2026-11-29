@@ -9,6 +9,8 @@ The 0.x entries are reconstructed history; their commit ranges are commit hashes
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-11-29
+
 ### Added
 - Docs: setup guide and ready-made sing-box profile (`tools/ios-client/`) for iPhone native apps such as
   TradingView and IBKR that don't fully honor the iPhone's Wi-Fi proxy setting. sing-box runs a local
